@@ -41,3 +41,47 @@ test('digest includes leads received between 00:00 and 05:30 IST', async () => {
   await t.close();
 });
 ```
+
+## "Leads today" counter drops back to zero on the live site
+
+**Location:** `server/app.js` (`GET /api/stats`, `POST /api/leads`)
+
+Previously, `leadsToday` was stored in process-local memory (`let leadsToday = 0`). On AWS Lambda, multiple concurrent instances run independently and cold-start or shut down over time, so requests routed to a fresh or different instance returned `0` instead of the actual count in the database.
+
+Calculating the count directly from the `leads` table for the current IST day (`istDayWindow(clock())`) keeps `GET /api/stats` consistent across all instances.
+
+### Failing Test Case (Before Fix) / Passing Test Case (After Fix)
+
+```js
+test('stats count persists across separate app instances sharing a database', async () => {
+  const clock = () => new Date();
+  const db = openDb(':memory:');
+  migrate(db);
+
+  // Instance 1 receives a lead
+  const app1 = createApp({ db, mailer: createMailer(db, { delayMs: 5 }), clock });
+  const server1 = await new Promise((resolve) => {
+    const s = app1.listen(0, () => resolve(s));
+  });
+  await fetch(`http://127.0.0.1:${server1.address().port}/api/leads`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ name: 'Asha', email: 'asha@mail.example', message: 'Hello' }),
+  });
+
+  // Instance 2 (simulating a different/cold-started Lambda instance) serves /api/stats
+  const app2 = createApp({ db, mailer: createMailer(db, { delayMs: 5 }), clock });
+  const server2 = await new Promise((resolve) => {
+    const s = app2.listen(0, () => resolve(s));
+  });
+  const res = await fetch(`http://127.0.0.1:${server2.address().port}/api/stats`);
+  const body = await res.json();
+
+  // Fails before fix (app2's in-memory leadsToday is 0); passes after fix (returns 1 from DB)
+  assert.equal(res.status, 200);
+  assert.equal(body.leadsToday, 1);
+
+  await new Promise((r) => server1.close(r));
+  await new Promise((r) => server2.close(r));
+});
+```
