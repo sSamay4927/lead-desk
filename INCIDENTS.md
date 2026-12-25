@@ -294,3 +294,83 @@ test('existing notes retain their text after migrations run', async () => {
   await new Promise((r) => server.close(r));
 });
 ```
+
+## Duplicate leads and thank-you emails on retried form submissions
+
+**Location:** `server/migrations/005_unique_submission_id.sql`, `server/app.js` (`POST /api/leads`), `web/src/EnquiryForm.jsx`
+
+**Problem:** `leads.submission_id` had no `UNIQUE` constraint, and `POST /api/leads` called `await mailer.send(...)` before inserting into `leads` without checking for duplicate `submission_id` values. In addition, `EnquiryForm` did not disable the `Send` button while a submission was in flight. On slow connections, tapping `Send` twice sent two concurrent requests with the same `submission_id`, creating two leads and sending two thank-you emails.
+
+### Before
+
+```js
+// server/app.js
+await mailer.send({
+  to: email,
+  subject: 'Thanks for your enquiry',
+  body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
+});
+
+const result = db
+  .prepare('INSERT INTO leads (name, email, phone, message, team, submission_id) VALUES (?, ?, ?, ?, ?, ?)')
+  .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
+
+res.status(201).json({ id: Number(result.lastInsertRowid) });
+```
+
+### After
+
+```sql
+-- server/migrations/005_unique_submission_id.sql
+CREATE UNIQUE INDEX idx_leads_submission_id ON leads(submission_id);
+```
+
+```js
+// server/app.js
+const result = db
+  .prepare(
+    `INSERT INTO leads (name, email, phone, message, team, submission_id)
+     VALUES (?, ?, ?, ?, ?, ?)
+     ON CONFLICT(submission_id) DO NOTHING`,
+  )
+  .run(name.trim(), email.trim(), phone ?? null, message.trim(), leadTeam, submission_id ?? null);
+
+if (result.changes === 0) {
+  const existing = db.prepare('SELECT id FROM leads WHERE submission_id = ?').get(submission_id);
+  return res.status(200).json({ id: existing.id });
+}
+
+await mailer.send({
+  to: email,
+  subject: 'Thanks for your enquiry',
+  body: `Hi ${name.trim()}, thanks for getting in touch. Our ${leadTeam} team will reply shortly.`,
+});
+
+res.status(201).json({ id: Number(result.lastInsertRowid) });
+```
+
+### Failing Test Case (Before Fix) / Passing Test Case (After Fix)
+
+```js
+test('concurrent enquiries with the same submission_id create one lead and one email', async () => {
+  const t = await startTestServer();
+  const payload = {
+    name: 'Test Person',
+    email: 'test@mail.example',
+    message: 'Hello',
+    submission_id: '11111111-1111-4111-8111-111111111111',
+  };
+
+  const [first, second] = await Promise.all([
+    t.request('/api/leads', { method: 'POST', body: payload }),
+    t.request('/api/leads', { method: 'POST', body: payload }),
+  ]);
+
+  // Fails before fix: 2 rows in leads, 2 rows in outbox, and different IDs
+  assert.equal(first.body.id, second.body.id);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM leads').get().n, 1);
+  assert.equal(t.db.prepare('SELECT COUNT(*) AS n FROM outbox').get().n, 1);
+
+  await t.close();
+});
+```
