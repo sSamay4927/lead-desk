@@ -235,3 +235,62 @@ test('sales manager cannot list, view, or add notes to accounts leads', async ()
   await t.close();
 });
 ```
+
+## Notes on every lead show up empty after migration 003
+
+**Location:** `server/migrations/003_notes_content.sql`, `server/migrations/004_backfill_notes_content.sql`
+
+**Problem:** `003_notes_content.sql` added a `content` column to `notes` and ran `UPDATE notes SET content = body WHERE content IS NOT NULL;`. Because a newly added column is `NULL` for all existing rows, `WHERE content IS NOT NULL` matched zero rows and left `content` as `NULL`. Since `GET /api/leads/:id` reads `notes.content AS text`, all existing notes appeared empty. Because `003_notes_content.sql` has already been applied in production and recorded in `schema_migrations`, it must not be edited; a new migration (`004_backfill_notes_content.sql`) is required.
+
+### Before
+
+```sql
+-- server/migrations/003_notes_content.sql (already applied in production)
+ALTER TABLE notes ADD COLUMN content TEXT;
+UPDATE notes SET content = body WHERE content IS NOT NULL;
+```
+
+### After
+
+```sql
+-- server/migrations/004_backfill_notes_content.sql (new migration)
+UPDATE notes SET content = body WHERE content IS NULL;
+```
+
+### Failing Test Case (Before Fix) / Passing Test Case (After Fix)
+
+```js
+test('existing notes retain their text after migrations run', async () => {
+  const db = openDb(':memory:');
+  // Simulate a database at migration 002 with an existing note
+  db.exec('CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT NOT NULL)');
+  db.exec(readFileSync('server/migrations/001_init.sql', 'utf8'));
+  db.exec(readFileSync('server/migrations/002_notes.sql', 'utf8'));
+  db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run('001_init.sql', new Date().toISOString());
+  db.prepare('INSERT INTO schema_migrations (name, applied_at) VALUES (?, ?)').run('002_notes.sql', new Date().toISOString());
+
+  addUser(db, { id: 1, role: 'admin', team: 'sales' });
+  const leadId = Number(
+    db.prepare('INSERT INTO leads (name, email, message) VALUES (?, ?, ?)').run('Asha', 'a@mail.example', 'Hi').lastInsertRowid,
+  );
+  db.prepare('INSERT INTO notes (lead_id, author_id, body) VALUES (?, ?, ?)').run(leadId, 1, 'Called customer');
+
+  // Apply remaining migrations (003, and 004 after the fix)
+  migrate(db);
+
+  const app = createApp({ db, mailer: createMailer(db, { delayMs: 5 }) });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, () => resolve(s));
+  });
+  const res = await fetch(`http://127.0.0.1:${server.address().port}/api/leads/${leadId}`, {
+    headers: { 'x-user-id': '1' },
+  });
+  const body = await res.json();
+
+  // Fails before 004 (body.notes[0].text is null); passes after 004
+  assert.equal(res.status, 200);
+  assert.equal(body.notes[0].text, 'Called customer');
+
+  await new Promise((r) => server.close(r));
+});
+```
