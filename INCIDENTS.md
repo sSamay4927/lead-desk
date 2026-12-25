@@ -85,3 +85,51 @@ test('stats count persists across separate app instances sharing a database', as
   await new Promise((r) => server2.close(r));
 });
 ```
+
+## Leads list takes several seconds to load with a few hundred leads
+
+**Location:** `server/app.js` (`GET /api/leads`)
+
+**Problem:** `GET /api/leads` had an N+1 query pattern: it fetched all matching `leads` in one query, then looped over every lead in JavaScript to run separate `SELECT name FROM users WHERE id = ?` and `SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?` queries. With a few hundred leads and ~10 ms per query round trip in production, this issued hundreds of sequential queries per request.
+
+### Before (Slow N+1 Query)
+
+```js
+app.get('/api/leads', requireUser, (req, res) => {
+  const scope = leadScope(req.user);
+  const leads = db
+    .prepare(`SELECT * FROM leads WHERE ${scope.where} ORDER BY created_at DESC`)
+    .all(...scope.params);
+
+  const rows = leads.map((lead) => {
+    const owner = lead.owner_id ? db.prepare('SELECT name FROM users WHERE id = ?').get(lead.owner_id) : null;
+    const { count } = db.prepare('SELECT COUNT(*) AS count FROM notes WHERE lead_id = ?').get(lead.id);
+    return { ...lead, owner_name: owner?.name ?? null, notes_count: count };
+  });
+
+  res.json(rows);
+});
+```
+
+### After (Single `JOIN` Query)
+
+```js
+app.get('/api/leads', requireUser, (req, res) => {
+  const scope = leadScope(req.user);
+  const rows = db
+    .prepare(
+      `SELECT leads.*,
+              users.name AS owner_name,
+              COUNT(notes.id) AS notes_count
+       FROM leads
+       LEFT JOIN users ON users.id = leads.owner_id
+       LEFT JOIN notes ON notes.lead_id = leads.id
+       WHERE ${scope.where}
+       GROUP BY leads.id
+       ORDER BY leads.created_at DESC`,
+    )
+    .all(...scope.params);
+
+  res.json(rows);
+});
+```
