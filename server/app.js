@@ -76,8 +76,15 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
     res.json(rows);
   });
 
+  function findScopedLead(user, id, columns = '*') {
+    const scope = leadScope(user);
+    return db
+      .prepare(`SELECT ${columns} FROM leads WHERE leads.id = ? AND (${scope.where})`)
+      .get(Number(id), ...scope.params);
+  }
+
   app.get('/api/leads/:id', requireUser, (req, res) => {
-    const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(Number(req.params.id));
+    const lead = findScopedLead(req.user, req.params.id);
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
     const notes = db
@@ -94,7 +101,7 @@ export function createApp({ db, mailer = createMailer(db), clock = () => new Dat
   app.post('/api/leads/:id/notes', requireUser, (req, res) => {
     const text = req.body?.text?.trim();
     if (!text) return res.status(400).json({ error: 'Note text is required' });
-    const lead = db.prepare('SELECT id FROM leads WHERE id = ?').get(Number(req.params.id));
+    const lead = findScopedLead(req.user, req.params.id, 'id');
     if (!lead) return res.status(404).json({ error: 'Lead not found' });
 
     const result = db

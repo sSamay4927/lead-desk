@@ -133,3 +133,105 @@ app.get('/api/leads', requireUser, (req, res) => {
   res.json(rows);
 });
 ```
+
+## Sales manager can see and access Accounts team leads
+
+**Location:** `server/lib/access.js` (`leadScope`), `server/app.js` (`GET /api/leads/:id`, `POST /api/leads/:id/notes`)
+
+**Problem:** `leadScope` grouped `manager` with `admin` and returned `1 = 1`, giving managers unrestricted access to leads across all teams. In addition, `GET /api/leads/:id` and `POST /api/leads/:id/notes` looked up leads by `id` without applying `leadScope(req.user)`, allowing direct access to out-of-scope leads by ID.
+
+### Before
+
+```js
+// server/lib/access.js
+export function leadScope(user) {
+  if (user.role === 'admin' || user.role === 'manager') return { where: '1 = 1', params: [] };
+  return {
+    where: 'leads.team = ? AND (leads.owner_id = ? OR leads.owner_id IS NULL)',
+    params: [user.team, user.id],
+  };
+}
+
+// server/app.js
+app.get('/api/leads/:id', requireUser, (req, res) => {
+  const lead = db.prepare('SELECT * FROM leads WHERE id = ?').get(Number(req.params.id));
+  ...
+});
+
+app.post('/api/leads/:id/notes', requireUser, (req, res) => {
+  ...
+  const lead = db.prepare('SELECT id FROM leads WHERE id = ?').get(Number(req.params.id));
+  ...
+});
+```
+
+### After
+
+```js
+// server/lib/access.js
+export function leadScope(user) {
+  if (user.role === 'admin') return { where: '1 = 1', params: [] };
+  if (user.role === 'manager') return { where: 'leads.team = ?', params: [user.team] };
+  return {
+    where: 'leads.team = ? AND (leads.owner_id = ? OR leads.owner_id IS NULL)',
+    params: [user.team, user.id],
+  };
+}
+
+// server/app.js
+function findScopedLead(user, id, columns = '*') {
+  const scope = leadScope(user);
+  return db
+    .prepare(`SELECT ${columns} FROM leads WHERE leads.id = ? AND (${scope.where})`)
+    .get(Number(id), ...scope.params);
+}
+
+app.get('/api/leads/:id', requireUser, (req, res) => {
+  const lead = findScopedLead(req.user, req.params.id);
+  ...
+});
+
+app.post('/api/leads/:id/notes', requireUser, (req, res) => {
+  ...
+  const lead = findScopedLead(req.user, req.params.id, 'id');
+  ...
+});
+```
+
+### Failing Test Case (Before Fix) / Passing Test Case (After Fix)
+
+```js
+test('sales manager cannot list, view, or add notes to accounts leads', async () => {
+  const t = await startTestServer();
+  addUser(t.db, { id: 2, role: 'manager', team: 'sales' });
+
+  const salesLead = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'Sales Lead', email: 'sales@mail.example', message: 'Quote', team: 'sales' },
+  });
+  const accountsLead = await t.request('/api/leads', {
+    method: 'POST',
+    body: { name: 'Accounts Lead', email: 'acct@mail.example', message: 'Invoice', team: 'accounts' },
+  });
+
+  // List only includes sales leads (fails before fix: returns 2 leads)
+  const listRes = await t.request('/api/leads', { userId: 2 });
+  assert.equal(listRes.status, 200);
+  assert.equal(listRes.body.length, 1);
+  assert.equal(listRes.body[0].id, salesLead.body.id);
+
+  // Direct detail lookup for accounts lead is denied (fails before fix: returns 200)
+  const detailRes = await t.request(`/api/leads/${accountsLead.body.id}`, { userId: 2 });
+  assert.equal(detailRes.status, 404);
+
+  // Adding a note to accounts lead is denied (fails before fix: returns 201)
+  const noteRes = await t.request(`/api/leads/${accountsLead.body.id}/notes`, {
+    method: 'POST',
+    userId: 2,
+    body: { text: 'Should not be allowed' },
+  });
+  assert.equal(noteRes.status, 404);
+
+  await t.close();
+});
+```
